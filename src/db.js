@@ -96,6 +96,17 @@ function migrate(db) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS project_notes (
+      id INTEGER PRIMARY KEY,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      author_id INTEGER NOT NULL REFERENCES users(id),
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_project_notes_project ON project_notes(project_id, created_at);
+
     CREATE TABLE IF NOT EXISTS activity (
       id INTEGER PRIMARY KEY,
       task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -490,7 +501,8 @@ export function listTasks(db, filters) {
     params.push(filters.today);
   }
   if (filters.nodue) where.push("(t.due_date IS NULL OR t.due_date = '')");
-  if (filters.projectId) {
+  if (filters.projectNone) where.push('t.project_id IS NULL');
+  else if (filters.projectId) {
     where.push('t.project_id = ?');
     params.push(filters.projectId);
   }
@@ -786,6 +798,143 @@ export function listProjects(db) {
   return db.prepare('SELECT id, name FROM projects ORDER BY name COLLATE NOCASE').all();
 }
 
+function excerptText(body) {
+  const text = String(body || '').replace(/@\[([^\]]*)\]\(\d+\)/g, '@$1').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length <= 90 ? text : `${text.slice(0, 87)}…`;
+}
+
+export function projectBoards(db, { today, userId = null, search = '', mineUserId = null, overdueOnly = false } = {}) {
+  const tasks = db.prepare(`
+    SELECT id, title, status, priority, due_date, project_id, updated_at, waiting_on, push_count, description, created_by
+    FROM tasks WHERE deleted_at IS NULL
+  `).all();
+  const creators = new Map(db.prepare('SELECT id, name FROM users').all().map((row) => [row.id, row.name]));
+  const links = db.prepare(`
+    SELECT ta.task_id, u.id, u.name, u.color
+    FROM task_assignees ta
+    JOIN users u ON u.id = ta.user_id
+    ORDER BY u.name COLLATE NOCASE
+  `).all();
+  const byTask = new Map();
+  for (const link of links) {
+    if (!byTask.has(link.task_id)) byTask.set(link.task_id, []);
+    byTask.get(link.task_id).push({ id: link.id, name: link.name, color: colorForUser(link.id, link.color) });
+  }
+  const latestComment = new Map();
+  for (const row of db.prepare(`
+    SELECT t.project_id AS project_id, c.task_id, c.body, u.name AS author
+    FROM comments c
+    JOIN tasks t ON t.id = c.task_id AND t.deleted_at IS NULL
+    JOIN users u ON u.id = c.author_id
+    ORDER BY c.id DESC
+  `).all()) {
+    const key = row.project_id || 0;
+    if (!latestComment.has(key)) latestComment.set(key, { author: row.author, text: excerptText(row.body), taskId: row.task_id });
+  }
+  const unreadSnippet = new Map();
+  if (userId) {
+    const unread = db.prepare(`
+      SELECT n.task_id, t.project_id
+      FROM mention_notices n
+      JOIN tasks t ON t.id = n.task_id AND t.deleted_at IS NULL
+      WHERE n.user_id = ? AND n.read_at IS NULL
+    `).all(userId);
+    const taskIds = [...new Set(unread.map((row) => row.task_id))];
+    const commentByTask = new Map();
+    if (taskIds.length) {
+      const marks = taskIds.map(() => '?').join(',');
+      for (const row of db.prepare(`
+        SELECT c.task_id, c.body, u.name AS author
+        FROM comments c
+        JOIN users u ON u.id = c.author_id
+        WHERE c.task_id IN (${marks})
+        ORDER BY c.id DESC
+      `).all(...taskIds)) {
+        if (!commentByTask.has(row.task_id)) commentByTask.set(row.task_id, { author: row.author, text: excerptText(row.body) });
+      }
+    }
+    for (const row of unread) {
+      const key = row.project_id || 0;
+      if (unreadSnippet.has(key)) continue;
+      const comment = commentByTask.get(row.task_id);
+      const task = tasks.find((item) => item.id === row.task_id);
+      const text = comment?.text || excerptText(task?.description || '');
+      if (!text) continue;
+      unreadSnippet.set(key, { author: comment?.author || creators.get(task?.created_by) || 'Someone', text, unread: true });
+    }
+  }
+  const rank = { urgent: 0, high: 1, med: 2, low: 3 };
+  const buckets = db.prepare('SELECT id, name FROM projects ORDER BY name COLLATE NOCASE').all()
+    .map((project) => ({ id: project.id, name: project.name }));
+  buckets.push({ id: null, name: 'No project' });
+  const cutoff = shiftDate(today, -7);
+  const rows = [];
+  for (const bucket of buckets) {
+    const mine = tasks.filter((task) => (bucket.id ? task.project_id === bucket.id : !task.project_id));
+    if (!mine.length) continue;
+    const term = String(search || '').trim().toLowerCase();
+    if (term && !bucket.name.toLowerCase().includes(term)) continue;
+    const open = mine.filter((task) => task.status !== 'done');
+    if (mineUserId) {
+      const involved = mine.some((task) => (byTask.get(task.id) || []).some((person) => person.id === mineUserId));
+      if (!involved) continue;
+    }
+    const overdue = open.filter((task) => countsAsOverdue(task, today));
+    if (overdueOnly && !overdue.length) continue;
+    const people = new Map();
+    for (const task of open) {
+      for (const person of byTask.get(task.id) || []) {
+        if (!people.has(person.id)) people.set(person.id, person);
+      }
+    }
+    const next = [...open].sort((a, b) => {
+      const ad = a.due_date || '9999-99-99';
+      const bd = b.due_date || '9999-99-99';
+      if (ad !== bd) return ad < bd ? -1 : 1;
+      const ar = rank[a.priority] ?? 4;
+      const br = rank[b.priority] ?? 4;
+      if (ar !== br) return ar - br;
+      return a.id - b.id;
+    })[0] || null;
+    const updated = mine.reduce((max, task) => (task.updated_at > max ? task.updated_at : max), '');
+    const waitingOpen = open.filter((task) => String(task.waiting_on || '').trim());
+    const slippingOpen = open.filter((task) => Number(task.push_count) >= 1 && !String(task.waiting_on || '').trim() && !countsAsOverdue(task, today));
+    let health = 'ontrack';
+    if (overdue.length) health = 'late';
+    else if (slippingOpen.length) health = 'slipping';
+    else if (waitingOpen.length) health = 'waiting';
+    const lastDay = dateInJohannesburg(updated);
+    const key = bucket.id || 0;
+    rows.push({
+      id: bucket.id,
+      name: bucket.name,
+      done: mine.length - open.length,
+      total: mine.length,
+      open: open.length,
+      overdue: overdue.length,
+      pushed: open.some((task) => Number(task.push_count) >= 1),
+      health,
+      next,
+      people: [...people.values()],
+      updated,
+      stale: Boolean(open.length && lastDay && lastDay <= cutoff),
+      snippet: unreadSnippet.get(key) || latestComment.get(key) || null,
+      tone: overdue.length ? 'overdue' : (open.some((task) => Number(task.push_count) >= 1) ? 'pushed' : ''),
+    });
+  }
+  const healthRank = { late: 0, slipping: 1, waiting: 2, ontrack: 3 };
+  rows.sort((a, b) => {
+    const byHealth = healthRank[a.health] - healthRank[b.health];
+    if (byHealth) return byHealth;
+    const ad = a.next?.due_date || '9999-99-99';
+    const bd = b.next?.due_date || '9999-99-99';
+    if (ad !== bd) return ad < bd ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return rows;
+}
+
 export function boardSnapshot(db) {
   const totals = timeTotals(db);
   return {
@@ -816,6 +965,38 @@ export function boardSnapshot(db) {
 
 export function getProject(db, id) {
   return db.prepare('SELECT id, name FROM projects WHERE id = ?').get(id) || null;
+}
+
+export function listProjectNotes(db, projectId) {
+  return db.prepare(`
+    SELECT n.id, n.project_id, n.author_id, n.body, n.created_at, n.updated_at,
+      u.name AS author_name, u.color AS author_color
+    FROM project_notes n
+    JOIN users u ON u.id = n.author_id
+    WHERE n.project_id = ?
+    ORDER BY n.created_at DESC, n.id DESC
+  `).all(projectId).map((row) => ({ ...row, author_color: colorForUser(row.author_id, row.author_color) }));
+}
+
+export function addProjectNote(db, { projectId, authorId, body }) {
+  const now = new Date().toISOString();
+  const info = db.prepare(`
+    INSERT INTO project_notes (project_id, author_id, body, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(projectId, authorId, body, now, now);
+  return Number(info.lastInsertRowid);
+}
+
+export function getProjectNote(db, id) {
+  return db.prepare('SELECT * FROM project_notes WHERE id = ?').get(id) || null;
+}
+
+export function updateProjectNote(db, id, body) {
+  db.prepare('UPDATE project_notes SET body = ?, updated_at = ? WHERE id = ?').run(body, new Date().toISOString(), id);
+}
+
+export function deleteProjectNote(db, id) {
+  db.prepare('DELETE FROM project_notes WHERE id = ?').run(id);
 }
 
 export function findOrCreateProject(db, name) {

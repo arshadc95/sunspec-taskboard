@@ -42,6 +42,12 @@ import {
   findOrCreateProject,
   getAttachment,
   getProject,
+  projectBoards,
+  listProjectNotes,
+  addProjectNote,
+  getProjectNote,
+  updateProjectNote,
+  deleteProjectNote,
   listActivity,
   listAttachments,
   activeUserIds,
@@ -100,6 +106,7 @@ import { buildManage } from './manage.js';
 import { fileExpiry, grokConnected, grokFileExpiry, isPdf, mountBot, pdfFilename, postGrokWebhook, rateLimitMessage, recentContext, webhookFiles } from './grok.js';
 import {
   renderBoard,
+  renderProjects,
   renderCalendar,
   renderForbidden,
   renderLogin,
@@ -425,8 +432,31 @@ export function createApp(config) {
 
   app.get('/', requireUser, (req, res) => {
     const filters = readFilters(req);
+    const taskList = filters.tasks || filters.inbox || filters.projectId || filters.projectNone
+      || filters.status || filters.overdue || filters.search || filters.sort || filters.due
+      || filters.mine || filters.assigneeId;
+    if (!taskList) {
+      html(res, 200, renderProjects({
+        user: req.user,
+        csrf: ensureCsrf(req, res),
+        msg: String(req.query.msg || ''),
+        rows: projectBoards(db, {
+          today: filters.today,
+          userId: req.user.id,
+          search: filters.pq,
+          mineUserId: filters.pmine ? req.user.id : null,
+          overdueOnly: filters.poverdue,
+        }),
+        projects: listProjects(db),
+        today: filters.today,
+        day: myDay(db, req.user.id, filters.today),
+        counts: boardCounts(db, filters.today),
+        filters,
+      }));
+      return;
+    }
     const listed = listTasks(db, filters);
-    if (filters.mentions) attachMentionHints(db, listed, req.user.id);
+    if (filters.inbox) attachMentionHints(db, listed, req.user.id);
     const tasks = withTime(db, listed);
     const people = listActiveUsers(db);
     html(res, 200, renderBoard({
@@ -444,7 +474,50 @@ export function createApp(config) {
       highlight: numericId(req.query.highlight),
       openForm: req.query.newtask === '1',
       toast: toastFrom(req),
+      notes: filters.projectId ? listProjectNotes(db, filters.projectId) : [],
     }));
+  });
+
+  function readNote(body) {
+    const text = String(body.body || '').trim();
+    if (!text || text.length > 4000) return null;
+    return text;
+  }
+
+  app.post('/projects/:id/notes', requireUser, (req, res) => {
+    if (!csrfOk(req)) return res.status(403).type('text').send('Form expired. Reload the page and try again.');
+    const project = getProject(db, numericId(req.params.id));
+    if (!project) return html(res, 404, renderNotFound({ user: req.user, csrf: ensureCsrf(req, res) }));
+    const body = readNote(req.body);
+    if (!body) return res.redirect(`/?project=${project.id}&msg=invalid`);
+    addProjectNote(db, { projectId: project.id, authorId: req.user.id, body });
+    res.redirect(`/?project=${project.id}`);
+  });
+
+  app.post('/projects/:id/notes/:noteId', requireUser, (req, res) => {
+    if (!csrfOk(req)) return res.status(403).type('text').send('Form expired. Reload the page and try again.');
+    const project = getProject(db, numericId(req.params.id));
+    const note = getProjectNote(db, numericId(req.params.noteId));
+    if (!project || !note || note.project_id !== project.id) return html(res, 404, renderNotFound({ user: req.user, csrf: ensureCsrf(req, res) }));
+    if (req.user.role !== 'superuser' && note.author_id !== req.user.id) {
+      return html(res, 403, renderForbidden({ user: req.user, csrf: ensureCsrf(req, res) }));
+    }
+    const body = readNote(req.body);
+    if (!body) return res.redirect(`/?project=${project.id}&msg=invalid`);
+    updateProjectNote(db, note.id, body);
+    res.redirect(`/?project=${project.id}`);
+  });
+
+  app.post('/projects/:id/notes/:noteId/delete', requireUser, (req, res) => {
+    if (!csrfOk(req)) return res.status(403).type('text').send('Form expired. Reload the page and try again.');
+    const project = getProject(db, numericId(req.params.id));
+    const note = getProjectNote(db, numericId(req.params.noteId));
+    if (!project || !note || note.project_id !== project.id) return html(res, 404, renderNotFound({ user: req.user, csrf: ensureCsrf(req, res) }));
+    if (req.user.role !== 'superuser' && note.author_id !== req.user.id) {
+      return html(res, 403, renderForbidden({ user: req.user, csrf: ensureCsrf(req, res) }));
+    }
+    deleteProjectNote(db, note.id);
+    res.redirect(`/?project=${project.id}`);
   });
 
   app.get('/calendar', requireUser, (req, res) => {
@@ -1376,27 +1449,37 @@ function timerView(db, task, userId) {
 
 function readFilters(req) {
   const status = STATUSES.some(([value]) => value === req.query.status) ? req.query.status : '';
-  const mine = req.query.mine === '1';
+  const inbox = req.query.mentions === '1';
+  const scopeAll = req.query.scope === 'all';
+  let mine = req.query.mine === '1';
+  if (inbox && !scopeAll && req.query.assignee === undefined && req.query.mine !== '0') mine = true;
   let assigneeId = null;
   if (mine) assigneeId = req.user.id;
   else if (req.query.assignee === 'none') assigneeId = 'none';
   else if (/^\d+$/.test(String(req.query.assignee || ''))) assigneeId = Number(req.query.assignee);
-  const projectId = /^\d+$/.test(String(req.query.project || '')) ? Number(req.query.project) : null;
+  const projectNone = req.query.project === 'none';
+  const projectId = projectNone ? null : (/^\d+$/.test(String(req.query.project || '')) ? Number(req.query.project) : null);
   const due = req.query.due === 'today' ? todayDate() : '';
-  const mentions = req.query.mentions === '1';
   return {
     status,
     mine,
     assigneeId,
     projectId,
-    mentions,
+    projectNone,
+    mentions: inbox,
+    inbox,
+    tasks: req.query.tasks === '1',
+    scopeAll,
     due,
-    mentionUserId: mentions ? req.user.id : null,
+    mentionUserId: null,
     overdue: req.query.overdue === '1',
     nodue: req.query.nodue === '1',
     search: String(req.query.q || '').trim().slice(0, 100),
     sort: req.query.sort === 'priority_desc' || req.query.sort === 'priority_asc' ? req.query.sort : '',
     today: todayDate(),
+    pq: String(req.query.pq || '').trim().slice(0, 100),
+    pmine: req.query.pmine === '1',
+    poverdue: req.query.poverdue === '1',
   };
 }
 
@@ -1406,9 +1489,12 @@ function filterQuery(filters) {
   if (filters.mine) params.set('mine', '1');
   else if (filters.assigneeId === 'none') params.set('assignee', 'none');
   else if (filters.assigneeId) params.set('assignee', String(filters.assigneeId));
-  if (filters.projectId) params.set('project', String(filters.projectId));
+  if (filters.projectNone) params.set('project', 'none');
+  else if (filters.projectId) params.set('project', String(filters.projectId));
   if (filters.overdue) params.set('overdue', '1');
-  if (filters.mentions) params.set('mentions', '1');
+  if (filters.inbox) params.set('mentions', '1');
+  if (filters.tasks) params.set('tasks', '1');
+  if (filters.scopeAll) params.set('scope', 'all');
   if (filters.search) params.set('q', filters.search);
   if (filters.sort) params.set('sort', filters.sort);
   return params.toString();

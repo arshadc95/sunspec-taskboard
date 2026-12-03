@@ -29,7 +29,8 @@ test('an empty team card does not show a table of zeros', () => {
   assert.match(html, /On time —/);
   assert.match(html, /No streak/);
   assert.doesNotMatch(html, /None yet/);
-  assert.match(html, /Admin/);
+  assert.match(html, /role-admin/);
+  assert.doesNotMatch(html, /<h2>[\s\S]*?role-admin/);
   assert.doesNotMatch(html, /info-btn/);
   assert.doesNotMatch(html, /<table/);
 });

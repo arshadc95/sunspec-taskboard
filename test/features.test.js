@@ -292,14 +292,14 @@ test('an old database without colours still shows dots', { timeout: 60000 }, asy
     assert.equal(stored.color, PALETTE[0]);
     const session = await login(base, 'lindi@example.com', 'old-password');
     assert.equal(session.res.status, 302);
-    const home = await page(base, session.cookies, '/');
+    const home = await page(base, session.cookies, '/?tasks=1');
     assert.match(home.text, /class="who"[\s\S]*class="swatch c-[\s\S]*who-name">Lindi Nkosi/);
     assert.match(home.text, /<th>Assignee<\/th>[\s\S]*class="swatch c-[\s\S]*Lindi Nkosi/);
     const calendar = await page(base, session.cookies, '/calendar');
     assert.match(calendar.text, /class="chip[^"]*"[\s\S]*class="swatch c-[\s\S]*Roof check/);
 
     db.prepare("UPDATE users SET color = 'BLUE' WHERE email = 'lindi@example.com'").run();
-    const again = await page(base, session.cookies, '/');
+    const again = await page(base, session.cookies, '/?tasks=1');
     assert.match(again.text, /class="who"[\s\S]*class="swatch c-[\s\S]*who-name">Lindi Nkosi/);
     assert.match(again.text, /class="swatch c-[\s\S]*Lindi Nkosi/);
   } finally {

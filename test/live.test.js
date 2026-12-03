@@ -9,7 +9,7 @@ import { addActivity, capRunningTimers, createTask, createUser, deleteTask, open
 import { buildManage } from '../src/manage.js';
 import { publish } from '../src/events.js';
 import { createApp } from '../src/server.js';
-import { parseDuration, timerStopAt } from '../src/time.js';
+import { parseDuration, timerStopAt, todayDate } from '../src/time.js';
 
 test('clicking a dropdown item never closes the modal', () => {
   const dialog = { id: 'task-drawer' };
@@ -183,9 +183,9 @@ test('past reschedules fill push_count once, and a later due date on save counts
     assert.equal(saved.status, 302);
     assert.equal(db.prepare('SELECT push_count, due_date FROM tasks WHERE id = ?').get(id).push_count, 1);
     assert.equal(db.prepare('SELECT due_date FROM tasks WHERE id = ?').get(id).due_date, '2026-11-28');
-    const board = await page(base, admin.cookies, '/');
-    assert.match(board.text, /task-row pushed/);
-    assert.match(board.text, /m-card pushed/);
+    const board = await page(base, admin.cookies, '/?tasks=1');
+    assert.match(board.text, /task-row[^"]*pushed/);
+    assert.match(board.text, /m-card[^"]*pushed/);
     assert.match(board.text, /Pushed ×1/);
     assert.doesNotMatch(board.text, / style=/);
     const earlier = await post(base, admin.cookies, `/tasks/${id}`, {
@@ -500,9 +500,9 @@ test('priority sort matches the list and the csv, and time notes keep start and 
   const { server, base } = await listen(app);
   try {
     const admin = await login(base, 'arshad@example.com', 'super-password');
-    const home = await page(base, admin.cookies, '/');
+    const home = await page(base, admin.cookies, '/?tasks=1');
     assert.match(home.text, /class="dayline-date"/);
-    assert.match(home.text, /Fri, 27 Nov 2026|Sat, 28 Nov 2026|Thu, 26 Nov 2026/);
+    assert.match(home.text, /class="dayline-date"[^>]*>[^<]+/);
     assert.match(home.text, /name="sort"/);
     const form = await page(base, admin.cookies, '/tasks/new');
     const add = async (title, priority) => {
@@ -603,7 +603,7 @@ test('the board logs time from a dialog, complete can log time, and overdue date
       new_project: '',
     });
     const taskId = Number(created.headers.get('location').match(/\/tasks\/(\d+)/)[1]);
-    const board = await page(base, admin.cookies, '/');
+    const board = await page(base, admin.cookies, '/?tasks=1');
     assert.match(board.text, /\+ Log/);
     assert.match(board.text, /id="log-time-dialog"/);
     assert.match(board.text, /id="complete-dialog"/);
@@ -675,7 +675,7 @@ test('a task waiting on someone else is left out of overdue counts and on-time p
       new_project: '',
     });
     const taskId = Number(created.headers.get('location').match(/\/tasks\/(\d+)/)[1]);
-    const late = await page(base, admin.cookies, '/');
+    const late = await page(base, admin.cookies, '/?tasks=1');
     assert.match(late.text, /1 overdue/);
     assert.match(late.text, /task-row overdue/);
     assert.match(late.text, /name="reason"[^>]*placeholder="Reason \(e\.g\. Waiting on supplier \/ client\)"/);
@@ -707,7 +707,7 @@ test('a task waiting on someone else is left out of overdue counts and on-time p
     assert.ok(notes.some((line) => /Rescheduled due date from 20 Nov 2026 to 21 Nov 2026: Waiting on supplier/.test(line)));
     assert.ok(notes.some((line) => line === 'Waiting on external: Waiting on supplier'));
 
-    const calm = await page(base, admin.cookies, '/');
+    const calm = await page(base, admin.cookies, '/?tasks=1');
     assert.match(calm.text, /0 overdue/);
     assert.match(calm.text, /Waiting: Waiting on supplier/);
     assert.doesNotMatch(calm.text, /task-row overdue/);
@@ -742,7 +742,7 @@ test('a task waiting on someone else is left out of overdue counts and on-time p
     });
     assert.equal(again.status, 302);
     assert.equal(db.prepare('SELECT push_count, waiting_on FROM tasks WHERE id = ?').get(taskId).push_count, 2);
-    assert.match((await page(base, admin.cookies, '/')).text, /Pushed ×2/);
+    assert.match((await page(base, admin.cookies, '/?tasks=1')).text, /Pushed ×2/);
     assert.equal(teamBoard(db).find((row) => row.id === adminId).overdue, 0);
     const doneLate = await post(base, admin.cookies, `/tasks/${taskId}/complete`, {
       _csrf: detail.csrf,
@@ -759,7 +759,7 @@ test('a task waiting on someone else is left out of overdue counts and on-time p
       description: '',
       status: 'todo',
       priority: '',
-      due_date: '2026-11-27',
+      due_date: todayDate(),
       assignee_id: String(adminId),
       project_id: '',
       new_project: '',

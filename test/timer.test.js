@@ -146,7 +146,7 @@ test('task timers', { timeout: 60000 }, async () => {
     });
     const secondId = Number(second.headers.get('location').match(/\/tasks\/(\d+)/)[1]);
 
-    const boardBefore = await page(base, lindi.cookies, '/');
+    const boardBefore = await page(base, lindi.cookies, '/?tasks=1');
     assert.match(boardBefore.text, /class="title-link"/);
     assert.match(boardBefore.text, new RegExp(`data-href="/tasks/${firstId}"`));
 
@@ -158,7 +158,7 @@ test('task timers', { timeout: 60000 }, async () => {
     assert.match(detail.text, /Running since/);
     assert.match(detail.text, />Stop</);
     assert.match(detail.text, /timer-elapsed/);
-    const runningBoard = await page(base, lindi.cookies, '/');
+    const runningBoard = await page(base, lindi.cookies, '/?tasks=1');
     assert.match(runningBoard.text, /class="dot mine"/);
     assert.match(runningBoard.text, /<th>Time<\/th>/);
     assert.match(runningBoard.text, />Stop<\/[\s\S]{0,200}\+ Log/);

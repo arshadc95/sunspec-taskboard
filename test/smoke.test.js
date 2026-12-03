@@ -278,7 +278,7 @@ test('login, roles, tasks, and comments', { timeout: 60000 }, async () => {
     const cannotDeleteTask = await post(base, lindi.cookies, `/tasks/${assignedId}/delete`, { _csrf: lindiEdit.csrf });
     assert.equal(cannotDeleteTask.status, 403);
 
-    const board = await page(base, session.cookies, '/');
+    const board = await page(base, session.cookies, '/?tasks=1');
     const rows = [...board.text.matchAll(/<tr class="([^"]*)"[^>]*>([\s\S]*?)<\/tr>/g)];
     const install = rows.find((row) => row[2].includes('Install logger'));
     const finished = rows.find((row) => row[2].includes('Already finished'));

@@ -135,9 +135,12 @@ function listHref(filters, patch = {}) {
   if (next.mine) params.set('mine', '1');
   else if (next.assigneeId === 'none') params.set('assignee', 'none');
   else if (next.assigneeId) params.set('assignee', String(next.assigneeId));
-  if (next.projectId) params.set('project', String(next.projectId));
+  if (next.projectNone) params.set('project', 'none');
+  else if (next.projectId) params.set('project', String(next.projectId));
   if (next.overdue) params.set('overdue', '1');
-  if (next.mentions) params.set('mentions', '1');
+  if (next.inbox || next.mentions) params.set('mentions', '1');
+  if (next.tasks) params.set('tasks', '1');
+  if (next.scopeAll) params.set('scope', 'all');
   if (next.search) params.set('q', next.search);
   if (next.sort) params.set('sort', next.sort);
   const query = params.toString();
@@ -268,7 +271,7 @@ function layout({ title, user, active, crumb, actions = '', body, csrf, msg, peo
 <div class="shell">
   <aside class="sidebar">
     <nav class="nav">
-      ${navLink('/', 'tasks', 'Tasks', active)}
+      ${navLink('/', 'tasks', 'Projects', active)}
       ${navLink('/calendar', 'calendar', 'Calendar', active)}
       ${navLink('/?mentions=1', 'at', 'Mentions', active, unread)}
       ${navLink('/team', 'team', 'Team', active)}
@@ -290,7 +293,7 @@ function layout({ title, user, active, crumb, actions = '', body, csrf, msg, peo
   </div>
 </div>
 <nav class="bottom-nav">
-  <a class="${active === 'tasks' ? 'active' : ''}" href="/">Tasks</a>
+  <a class="${active === 'tasks' ? 'active' : ''}" href="/">Projects</a>
   <a class="${active === 'calendar' ? 'active' : ''}" href="/calendar">Calendar</a>
   <a class="${active === 'at' ? 'active' : ''}" href="/?mentions=1">Mentions${unread ? ` (${unread > 9 ? '9+' : unread})` : ''}</a>
   <a class="${active === 'team' ? 'active' : ''}" href="/team">Team</a>
@@ -724,13 +727,146 @@ function taskRow(task, today, user, csrf, back, highlight) {
   </tr>`;
 }
 
-export function renderBoard({ user, csrf, msg, tasks, filters, users, projects, counts, today, exportQuery, day, highlight, openForm, toast }) {
+function projectNotesCard(projectId, notes, user, csrf) {
+  const items = notes || [];
+  const renderNote = (note) => {
+    const canChange = user.role === 'superuser' || note.author_id === user.id;
+    return `<article class="project-note">
+      <header>${nameLine(note.author_name, note.author_color, note.author_id)} <time>${esc(formatDateTime(note.created_at))}</time></header>
+      <p>${esc(note.body)}</p>
+      ${canChange ? `<details class="note-edit"><summary>Edit</summary>
+        <form method="post" action="/projects/${projectId}/notes/${note.id}">
+          <input type="hidden" name="_csrf" value="${esc(csrf)}">
+          <textarea name="body" maxlength="4000" required>${esc(note.body)}</textarea>
+          <button class="btn btn-tiny" type="submit">Save</button>
+        </form>
+        <form method="post" action="/projects/${projectId}/notes/${note.id}/delete">
+          <input type="hidden" name="_csrf" value="${esc(csrf)}">
+          <button class="btn btn-tiny" type="submit">Delete</button>
+        </form>
+      </details>` : ''}
+    </article>`;
+  };
+  const head = items.slice(0, 3).map(renderNote).join('');
+  const rest = items.slice(3);
+  const more = rest.length ? `<details class="note-more"><summary>Show all</summary>${rest.map(renderNote).join('')}</details>` : '';
+  return sheet('Project notes', `
+    ${items.length ? `<div class="note-log">${head}${more}</div>` : '<p class="hint">No project notes yet.</p>'}
+    <form class="note-add" method="post" action="/projects/${projectId}/notes">
+      <input type="hidden" name="_csrf" value="${esc(csrf)}">
+      <label class="field"><span>Add a note</span>
+        <textarea name="body" maxlength="4000" required rows="2" placeholder="What was agreed, decided, or still open"></textarea>
+      </label>
+      <button class="btn btn-primary" type="submit">Add note</button>
+    </form>
+  `, false, 'tasks');
+}
+
+const HEALTH_LABEL = { late: 'Late', slipping: 'Slipping', waiting: 'Waiting', ontrack: 'On track' };
+
+function projectPeople(people) {
+  if (!people?.length) return '—';
+  const shown = people.slice(0, 3);
+  const extra = people.length - shown.length;
+  return `<span class="people-line">${shown.map((person) => nameLine(person.name, person.color, person.id)).join(' ')}${extra ? ` +${extra}` : ''}</span>`;
+}
+
+function projectNext(row) {
+  if (!row.open) return '<span class="next-done">Done</span>';
+  if (!row.next) return '—';
+  const badges = `${waitingMark(row.next)}${pushTag(row.next.push_count)}`;
+  const when = row.next.due_date ? `<span class="due">${esc(formatDue(row.next.due_date))}${badges}</span>` : badges;
+  return `${when}<span class="next-task">${esc(row.next.title)}</span>`;
+}
+
+function projectProgress(row) {
+  const pct = row.total ? Math.round((row.done / row.total) * 100) : 0;
+  return `<span class="progress-inline" title="${row.done} of ${row.total} done"><span class="w-${pct}"></span></span> ${row.done} / ${row.total}`;
+}
+
+export function renderProjects({ user, csrf, msg, rows, projects, today, day, counts, filters }) {
+  const mineDay = day || { open: 0, dueToday: 0, timer: null };
+  const list = rows || [];
+  const tableRows = list.map((row) => {
+    const href = row.id ? `/?project=${row.id}` : '/?project=none';
+    const snip = row.snippet?.text
+      ? `<span class="mention-snip"><strong>${esc(row.snippet.author)}</strong> ${esc(row.snippet.text)}</span>`
+      : '';
+    return `<tr class="project-row ${row.tone}" data-href="${href}">
+      <td><a class="title-link" href="${href}">${esc(row.name)}</a>${snip}</td>
+      <td><span class="health health-${row.health}">${HEALTH_LABEL[row.health]}</span>${row.stale ? '<span class="quiet-mark">Quiet 7d</span>' : ''}</td>
+      <td class="num">${projectProgress(row)}</td>
+      <td class="num">${row.open}</td>
+      <td class="num${row.overdue ? ' late' : ''}">${row.overdue}</td>
+      <td>${projectNext(row)}</td>
+      <td>${projectPeople(row.people)}</td>
+      <td class="when">${row.updated ? esc(formatDateTime(row.updated)) : '—'}</td>
+    </tr>`;
+  }).join('');
+  const cards = list.map((row) => {
+    const href = row.id ? `/?project=${row.id}` : '/?project=none';
+    const snip = row.snippet?.text
+      ? `<span class="mention-snip"><strong>${esc(row.snippet.author)}</strong> ${esc(row.snippet.text)}</span>`
+      : '';
+    return `<article class="project-card m-card ${row.tone}" data-href="${href}">
+      <a class="title-link" href="${href}">${esc(row.name)}</a>${snip}
+      <p><span class="health health-${row.health}">${HEALTH_LABEL[row.health]}</span>${row.stale ? '<span class="quiet-mark">Quiet 7d</span>' : ''}</p>
+      <div class="card-row"><span>${projectProgress(row)}</span><span>${row.open} open</span><span>${row.overdue} overdue</span></div>
+      <div class="card-meta">${projectNext(row)}</div>
+      <div class="card-meta">${projectPeople(row.people)} · ${row.updated ? esc(formatDateTime(row.updated)) : '—'}</div>
+    </article>`;
+  }).join('');
+  const body = `
+    <div class="dayline">
+      <div class="dayline-stats">
+        <span class="dayline-kicker">My day</span>
+        <time class="dayline-date" datetime="${esc(today)}">${esc(formatDayLabel(today))}</time>
+        <a href="/?mine=1">${mineDay.open} open</a>
+        <a href="/?mine=1&amp;due=today">${mineDay.dueToday} due today</a>
+        ${mineDay.timer ? `<a href="/tasks/${mineDay.timer.task_id}">Timer · ${esc(mineDay.timer.title)}</a>` : '<span>No timer running</span>'}
+        ${mineDay.review ? `<a class="day-flag" href="/tasks/${mineDay.review.task_id}">Auto-stopped · ${esc(mineDay.review.title)}</a>` : ''}
+      </div>
+    </div>
+    ${sheet('Projects', `
+      <form class="board-bar" method="get" action="/">
+        <label class="board-search"><input type="search" name="pq" value="${esc(filters?.pq || '')}" placeholder="Search" aria-label="Search projects"></label>
+        <label class="tog"><input type="checkbox" name="pmine" value="1"${filters?.pmine ? ' checked' : ''}><span>My tasks</span></label>
+        <label class="tog"><input type="checkbox" name="poverdue" value="1"${filters?.poverdue ? ' checked' : ''}><span>Overdue</span></label>
+        <a class="btn btn-tiny" href="/?tasks=1">All tasks</a>
+        <a class="btn btn-tiny" href="/?mentions=1">Mentions</a>
+        <a class="btn btn-tiny" href="/">Clear</a>
+      </form>
+      <div class="table-wrap board-table"><table class="grid">
+        <thead><tr><th>Project</th><th>Health</th><th>Progress</th><th>Open</th><th>Overdue</th><th>Next due</th><th>People</th><th>Updated</th></tr></thead>
+        <tbody>${tableRows || '<tr><td colspan="8">No projects yet.</td></tr>'}</tbody>
+      </table></div>
+      <div class="cards">${cards || '<p class="empty">No projects yet.</p>'}</div>
+    `, true, 'tasks')}`;
+  return layout({
+    title: 'Projects · Sunspec',
+    user,
+    csrf,
+    msg,
+    people: [],
+    active: 'tasks',
+    crumb: `<span>Projects</span> <span class="count-pill">${counts.open}</span> <span class="crumb-meta">${counts.overdue} overdue</span>`,
+    actions: '<a class="subbar-new" href="/tasks/new">+ New task</a>',
+    body,
+    projects,
+  });
+}
+
+export function renderBoard({ user, csrf, msg, tasks, filters, users, projects, counts, today, exportQuery, day, highlight, openForm, toast, notes = [] }) {
   const back = `/${exportQuery ? `?${exportQuery}` : ''}`;
+  const unseen = filters.inbox ? tasks.filter((task) => task.unreadMention && task.status !== 'done') : [];
+  const unseenIds = new Set(unseen.map((task) => task.id));
+  const grouped = filters.inbox ? tasks.filter((task) => !unseenIds.has(task.id)) : tasks;
   const openGroups = STATUSES.filter(([status]) => status !== 'done').map(([status, label]) => ({
     status,
     label,
-    rows: tasks.filter((task) => task.status === status),
+    rows: grouped.filter((task) => task.status === status),
   })).filter((group) => group.rows.length);
+  if (unseen.length) openGroups.unshift({ status: 'unseen', label: 'Unseen', rows: unseen });
   const doneRows = tasks.filter((task) => task.status === 'done');
   const showDone = filters.status === 'done'
     || doneRows.some((task) => String(task.id) === String(highlight || ''))
@@ -780,29 +916,45 @@ export function renderBoard({ user, csrf, msg, tasks, filters, users, projects, 
       </div>
     </div>
     <script type="application/json" id="standards-data">${JSON.stringify(standards).replace(/</g, '\\u003c')}</script>`;
+  const clearHref = filters.inbox ? '/?mentions=1' : '/';
+  const inboxSwitch = filters.inbox ? `<span class="inbox-switch"><a class="btn btn-tiny${filters.scopeAll ? '' : ' on'}" href="/?mentions=1">Mine</a><a class="btn btn-tiny${filters.scopeAll ? ' on' : ''}" href="/?mentions=1&amp;scope=all">Everyone</a></span>` : '';
   const filtersHtml = `<form class="board-bar" method="get" action="/" data-live>
+        ${filters.inbox ? '<input type="hidden" name="mentions" value="1">' : ''}
+        ${filters.tasks ? '<input type="hidden" name="tasks" value="1">' : ''}
+        ${filters.scopeAll ? '<input type="hidden" name="scope" value="all">' : ''}
         <select name="status" aria-label="Status">${options(STATUSES, filters.status, 'All statuses')}</select>
         <select name="assignee" aria-label="Assignee">${options(assigneeOptions, selectedAssignee)}</select>
-        <select name="project" aria-label="Project">${options((projects || []).map((project) => [String(project.id), project.name]), filters.projectId || '', 'All projects')}</select>
+        <select name="project" aria-label="Project">${options([['none', 'No project'], ...(projects || []).map((project) => [String(project.id), project.name])], filters.projectNone ? 'none' : (filters.projectId || ''), 'All projects')}</select>
         <label class="board-search"><input type="search" name="q" value="${esc(filters.search || '')}" placeholder="Search" aria-label="Search"></label>
+        ${inboxSwitch}
         <label class="tog"><input type="checkbox" name="mine" value="1"${filters.mine ? ' checked' : ''}><span>My tasks</span></label>
         <label class="tog"><input type="checkbox" name="overdue" value="1"${filters.overdue ? ' checked' : ''}><span>Overdue</span></label>
-        <label class="tog"><input type="checkbox" name="mentions" value="1"${filters.mentions ? ' checked' : ''}><span>Mentions</span></label>
         <select name="sort" aria-label="Sort">
           <option value="">Sort</option>
           <option value="priority_desc"${filters.sort === 'priority_desc' ? ' selected' : ''}>Priority high–low</option>
           <option value="priority_asc"${filters.sort === 'priority_asc' ? ' selected' : ''}>Priority low–high</option>
         </select>
         <a class="btn btn-tiny" data-csv href="/export.csv${exportQuery ? `?${esc(exportQuery)}` : ''}">CSV</a>
-        <a class="btn btn-tiny" href="/">Clear</a>
+        <a class="btn btn-tiny" href="${clearHref}">Clear</a>
       </form>`;
   const tasksBody = `${filtersHtml}${openGroups.length || doneRows.length ? table : '<p class="empty">No tasks match these filters.</p>'}`;
-  const markRead = filters.mentions
+  const markRead = filters.inbox
     ? `<form class="sheet-action" method="post" action="/mentions/read"><input type="hidden" name="_csrf" value="${esc(csrf)}"><button class="btn btn-tiny" type="submit">Mark all read</button></form>`
     : '';
+  const projectName = filters.projectNone
+    ? 'No project'
+    : ((projects || []).find((project) => project.id === filters.projectId)?.name || '');
+  const crumb = filters.projectId
+    ? `<a href="/">Projects</a> <span class="sep">›</span> <span>${esc(projectName)}</span>`
+    : filters.projectNone
+      ? `<a href="/">Projects</a> <span class="sep">›</span> <span>No project</span>`
+      : filters.inbox
+        ? `<a href="/">Projects</a> <span class="sep">›</span> <span>Tasks</span>`
+        : `<a href="/">Projects</a> <span class="sep">›</span> <span>All tasks</span> <span class="count-pill">${counts.open}</span> <span class="crumb-meta">${counts.overdue} overdue</span>`;
   const body = `
     ${myDayHtml}
-    ${sheet(filters.mentions ? 'Mentions' : 'Tasks', tasksBody, true, filters.mentions ? 'at' : 'tasks', markRead)}
+    ${filters.projectId ? projectNotesCard(filters.projectId, notes, user, csrf) : ''}
+    ${sheet(filters.inbox ? 'Tasks' : 'Tasks', tasksBody, true, filters.inbox ? 'at' : 'tasks', markRead)}
       <dialog id="task-drawer" class="drawer"${openForm ? ' data-open="1"' : ''}>
       <div class="drawer-bar"><h2>New task</h2><button type="button" class="drawer-close" data-close-drawer aria-label="Close">×</button></div>
       ${taskForm({ task: null, users, projects, csrf, canEdit: true, currentUser: user, today, from: 'board', autofocus: false })}
@@ -819,8 +971,8 @@ export function renderBoard({ user, csrf, msg, tasks, filters, users, projects, 
     msg,
     toast,
     people: users,
-    active: filters.mentions ? 'at' : 'tasks',
-    crumb: `<span>Tasks</span> <span class="count-pill">${counts.open}</span> <span class="crumb-meta">${counts.overdue} overdue</span>`,
+    active: filters.inbox ? 'at' : 'tasks',
+    crumb,
     actions: '<a class="subbar-new" href="/tasks/new" data-open-drawer>+ New task</a>',
     body,
   });
@@ -959,7 +1111,7 @@ export function renderTask({ user, csrf, msg, task, comments, users, projects, a
     toast,
     people: users,
     active: 'tasks',
-    crumb: `<a href="/">Tasks</a> <span class="sep">›</span> <span class="crumb-current">${esc(title)}</span>`,
+    crumb: `<a href="/">Projects</a> <span class="sep">›</span> <span class="crumb-current">${esc(title)}</span>`,
     body: `
       <div class="title-row"><h1>${esc(title)}</h1>${pageActions}</div>
       <div class="task-layout">
@@ -1057,7 +1209,7 @@ export function renderUsers({ user, csrf, msg, users, removed = null }) {
     csrf,
     msg,
     active: 'users',
-    crumb: '<a href="/">Tasks</a> <span class="sep">›</span> <span>Users</span>',
+    crumb: '<a href="/">Projects</a> <span class="sep">›</span> <span>Users</span>',
     body,
   });
 }
@@ -1185,7 +1337,7 @@ export function renderManage({ user, csrf, msg, board, projects }) {
     csrf,
     msg,
     active: 'chart',
-    crumb: '<a href="/">Tasks</a> <span class="sep">›</span> <span>Manage</span>',
+    crumb: '<a href="/">Projects</a> <span class="sep">›</span> <span>Manage</span>',
     body,
   });
 }
@@ -1286,7 +1438,7 @@ export function renderCalendar({ user, csrf, msg, tasks, filters, users, project
     msg,
     people: users,
     active: 'calendar',
-    crumb: '<a href="/">Tasks</a> <span class="sep">›</span> <span>Calendar</span>',
+    crumb: '<a href="/">Projects</a> <span class="sep">›</span> <span>Calendar</span>',
     body,
   });
 }
@@ -1315,7 +1467,7 @@ function teamTasks(row) {
 
 function teamCard(row) {
   return `<article class="person-card">
-    <h2>${nameLine(row.name, row.color, row.id)}${roleBadge(row.role)}</h2>
+    <h2>${nameLine(row.name, row.color, row.id)}</h2>
     <div class="person-nums">
       <span>Open</span>
       <span>Overdue</span>
@@ -1345,7 +1497,7 @@ export function renderTeam({ user, csrf, rows }) {
     user,
     csrf,
     active: 'team',
-    crumb: '<a href="/">Tasks</a> <span class="sep">›</span> <span>Team</span>',
+    crumb: '<a href="/">Projects</a> <span class="sep">›</span> <span>Team</span>',
     body,
   });
 }

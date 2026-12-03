@@ -99,7 +99,7 @@ test('complete, kudos, mentions, calendar, team', { timeout: 60000 }, async () =
     assert.match(opened.text, /@\[Thabang Madikgetla\]\(/);
     assert.match(opened.text, /Thabang Madikgetla/);
 
-    const board = await page(base, thabang, '/');
+    const board = await page(base, thabang, '/?tasks=1');
     assert.doesNotMatch(board.text, /row-remove/);
     assert.match(board.text, /data-live/);
     assert.match(board.text, /My day/);
@@ -125,11 +125,11 @@ test('complete, kudos, mentions, calendar, team', { timeout: 60000 }, async () =
       db.prepare('SELECT status FROM task_status_history WHERE task_id = ? ORDER BY id').all(taskId).map((row) => row.status),
       ['todo', 'review'],
     );
-    const inReview = await page(base, thabang, '/');
+    const inReview = await page(base, thabang, '/?tasks=1');
     assert.match(inReview.text, /Review <span class="group-count">1<\/span>/);
     assert.match(inReview.text, /Reviewer:[\s\S]*?Arshad/);
     assert.doesNotMatch(inReview.text, /data-send-review/);
-    const reviewMentions = await page(base, admin, '/?mentions=1');
+    const reviewMentions = await page(base, admin, '/?mentions=1&scope=all');
     assert.match(reviewMentions.text, /Site visit/);
     const detail = await page(base, admin, `/tasks/${taskId}`);
     assert.match(detail.text, /Reviewer:[\s\S]*?Arshad/);
@@ -173,7 +173,7 @@ test('complete, kudos, mentions, calendar, team', { timeout: 60000 }, async () =
     const removed = await post(base, admin, `/tasks/${taskId}/delete`, { _csrf: users.csrf, back: '/' });
     assert.equal(removed.status, 302);
     assert.equal(db.prepare('SELECT deleted_at IS NOT NULL AS gone FROM tasks WHERE id = ?').get(taskId).gone, 1);
-    const hidden = await page(base, admin, '/');
+    const hidden = await page(base, admin, '/?tasks=1');
     assert.doesNotMatch(hidden.text, />Site visit</);
     const calendarGone = await page(base, admin, '/calendar');
     assert.doesNotMatch(calendarGone.text, /Site visit/);
@@ -182,7 +182,7 @@ test('complete, kudos, mentions, calendar, team', { timeout: 60000 }, async () =
     assert.match(adminUsers.text, /Site visit/);
     const restored = await post(base, admin, `/tasks/${taskId}/restore`, { _csrf: users.csrf });
     assert.equal(restored.status, 302);
-    const visible = await page(base, admin, '/');
+    const visible = await page(base, admin, '/?tasks=1');
     assert.match(visible.text, /Site visit/);
   } finally {
     await new Promise((resolve) => server.close(resolve));

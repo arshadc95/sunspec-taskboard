@@ -546,7 +546,7 @@ test('a task can have several assignees', { timeout: 60000 }, async () => {
     assert.deepEqual(payload.task.assignee_ids.sort(), [lindi, thabang].sort());
     assert.equal(payload.task.assignees.length, 2);
     const taskId = payload.task.id;
-    const board = await page(base, admin, '/');
+    const board = await page(base, admin, '/?tasks=1');
     assert.match(board.text, /Shared job/);
     assert.match(board.text, /\+1/);
     const mine = await page(base, await login(base, 'thabang@example.com', 'thabang-password'), '/?mine=1');
