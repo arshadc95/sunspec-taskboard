@@ -107,6 +107,24 @@ function migrate(db) {
 
     CREATE INDEX IF NOT EXISTS idx_project_notes_project ON project_notes(project_id, created_at);
 
+    CREATE TABLE IF NOT EXISTS auth_events (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      action TEXT NOT NULL CHECK (action IN ('sign_in', 'sign_out')),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_events_user ON auth_events(user_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS project_views (
+      id INTEGER PRIMARY KEY,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_project_views_lookup ON project_views(project_id, user_id, created_at);
+
     CREATE TABLE IF NOT EXISTS activity (
       id INTEGER PRIMARY KEY,
       task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -477,6 +495,158 @@ export function recordLoginAttempt(db, ip) {
 
 export function clearLoginAttempts(db, ip) {
   db.prepare('DELETE FROM login_attempts WHERE ip = ?').run(ip);
+}
+
+const VIEW_WINDOW_MS = 30 * 60 * 1000;
+
+function activePerson(db, userId) {
+  const id = Number(userId);
+  if (!id) return null;
+  const row = db.prepare('SELECT id, is_bot FROM users WHERE id = ?').get(id);
+  if (!row || row.is_bot) return null;
+  return row;
+}
+
+export function recordSignIn(db, userId, now = new Date()) {
+  return recordAuthEvent(db, userId, 'sign_in', now);
+}
+
+export function recordSignOut(db, userId, now = new Date()) {
+  return recordAuthEvent(db, userId, 'sign_out', now);
+}
+
+function recordAuthEvent(db, userId, action, now) {
+  if (!activePerson(db, userId)) return false;
+  const at = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(at.getTime())) return false;
+  db.prepare('INSERT INTO auth_events (user_id, action, created_at) VALUES (?, ?, ?)').run(Number(userId), action, at.toISOString());
+  return true;
+}
+
+export function recordProjectView(db, projectId, userId, now = new Date()) {
+  if (!activePerson(db, userId)) return false;
+  const project = Number(projectId);
+  if (!project || !db.prepare('SELECT id FROM projects WHERE id = ?').get(project)) return false;
+  const at = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(at.getTime())) return false;
+  const stamp = at.toISOString();
+  const since = new Date(at.getTime() - VIEW_WINDOW_MS).toISOString();
+  const recent = db.prepare(`
+    SELECT id FROM project_views
+    WHERE project_id = ? AND user_id = ? AND created_at >= ? AND created_at <= ?
+    LIMIT 1
+  `).get(project, Number(userId), since, stamp);
+  if (recent) return false;
+  db.prepare('INSERT INTO project_views (project_id, user_id, created_at) VALUES (?, ?, ?)').run(project, Number(userId), stamp);
+  return true;
+}
+
+function dayGap(fromIso, today) {
+  const from = dateInJohannesburg(fromIso);
+  if (!from || !today) return null;
+  const [y1, m1, d1] = from.split('-').map(Number);
+  const [y2, m2, d2] = today.split('-').map(Number);
+  return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000);
+}
+
+function englishList(names) {
+  const shown = names.slice(0, 4);
+  const rest = names.length - shown.length;
+  const items = rest ? [...shown, `${rest} ${rest === 1 ? 'other' : 'others'}`] : shown;
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} or ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, or ${items.at(-1)}`;
+}
+
+export function auditBoard(db, now = new Date()) {
+  const today = todayDate(now);
+  const weekStart = startOfWeekIso(now);
+  const people = db.prepare(`
+    SELECT u.id, u.name, u.color,
+      (SELECT MAX(created_at) FROM auth_events e WHERE e.user_id = u.id AND e.action = 'sign_in') AS last_sign_in,
+      (SELECT COUNT(*) FROM auth_events e WHERE e.user_id = u.id AND e.action = 'sign_in' AND e.created_at >= ?) AS week_count,
+      (
+        SELECT p.name FROM project_views v
+        JOIN projects p ON p.id = v.project_id
+        WHERE v.user_id = u.id
+        ORDER BY v.created_at DESC, v.id DESC
+        LIMIT 1
+      ) AS last_project
+    FROM users u
+    WHERE u.active = 1 AND u.is_bot = 0
+  `).all(weekStart).map((row) => {
+    const gap = row.last_sign_in ? dayGap(row.last_sign_in, today) : null;
+    return {
+      id: row.id,
+      name: row.name,
+      color: colorForUser(row.id, row.color),
+      lastSignIn: row.last_sign_in || null,
+      weekCount: Number(row.week_count) || 0,
+      lastProject: row.last_project || '',
+      stale: !row.last_sign_in || gap >= 7,
+    };
+  });
+  people.sort((a, b) => {
+    if (a.lastSignIn && b.lastSignIn && a.lastSignIn !== b.lastSignIn) return a.lastSignIn < b.lastSignIn ? 1 : -1;
+    if (a.lastSignIn !== b.lastSignIn) return a.lastSignIn ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  const counts = new Map();
+  for (const row of db.prepare('SELECT project_id, user_id, COUNT(*) AS n FROM project_views GROUP BY project_id, user_id').all()) {
+    if (!counts.has(row.project_id)) counts.set(row.project_id, []);
+    counts.get(row.project_id).push({ userId: row.user_id, n: Number(row.n) });
+  }
+  const activeIds = new Set(people.map((person) => person.id));
+  const projects = db.prepare(`
+    SELECT p.id, p.name,
+      (SELECT COUNT(*) FROM project_views v WHERE v.project_id = p.id) AS views,
+      (SELECT COUNT(DISTINCT v.user_id) FROM project_views v WHERE v.project_id = p.id) AS viewers,
+      (SELECT MAX(v.created_at) FROM project_views v WHERE v.project_id = p.id) AS last_viewed
+    FROM projects p
+  `).all().map((row) => {
+    const seen = new Set((counts.get(row.id) || []).map((item) => item.userId));
+    const missing = people.filter((person) => !seen.has(person.id)).map((person) => person.name).sort((a, b) => a.localeCompare(b));
+    return {
+      id: row.id,
+      name: row.name,
+      views: Number(row.views) || 0,
+      people: Number(row.viewers) || 0,
+      lastViewed: row.last_viewed || null,
+      missing,
+      everyone: (Number(row.views) || 0) === 0 && people.length > 0,
+    };
+  });
+  projects.sort((a, b) => {
+    if (a.views !== b.views) return b.views - a.views;
+    if (a.lastViewed && b.lastViewed && a.lastViewed !== b.lastViewed) return a.lastViewed < b.lastViewed ? 1 : -1;
+    if (Boolean(a.lastViewed) !== Boolean(b.lastViewed)) return a.lastViewed ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  const notes = [];
+  for (const person of [...people].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!person.lastSignIn) notes.push({ tone: 'quiet', text: `${person.name} has no sign-in recorded.` });
+    else if (person.stale) {
+      const gap = dayGap(person.lastSignIn, today);
+      notes.push({ tone: 'quiet', text: `${person.name} has not signed in for ${gap} day${gap === 1 ? '' : 's'}.` });
+    }
+  }
+  for (const project of [...projects].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (project.views === 0) notes.push({ tone: 'noviews', text: `${project.name} has not been opened by anyone.` });
+  }
+  for (const project of [...projects].sort((a, b) => a.name.localeCompare(b.name))) {
+    const buckets = (counts.get(project.id) || []).filter((item) => activeIds.has(item.userId));
+    if (!buckets.length || !project.missing.length) continue;
+    const top = [...buckets].sort((a, b) => b.n - a.n || a.userId - b.userId)[0];
+    const rest = buckets.reduce((sum, item) => sum + item.n, 0) - top.n;
+    if (top.n <= rest) continue;
+    const name = people.find((person) => person.id === top.userId)?.name;
+    if (!name) continue;
+    notes.push({
+      tone: 'uneven',
+      text: `${project.name} was opened ${top.n} ${top.n === 1 ? 'time' : 'times'} by ${name}, and not at all by ${englishList(project.missing)}.`,
+    });
+  }
+  return { people, projects, notes };
 }
 
 function likeTerm(value) {

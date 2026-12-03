@@ -33,6 +33,10 @@ import {
   loginAttemptCount,
   openDatabase,
   recordLoginAttempt,
+  recordSignIn,
+  recordSignOut,
+  recordProjectView,
+  auditBoard,
   restoreTask,
   updateTask,
   updateUser,
@@ -105,6 +109,7 @@ import { countsAsOverdue, durationFromParts, entrySeconds, entrySpan, entryStart
 import { buildManage } from './manage.js';
 import { fileExpiry, grokConnected, grokFileExpiry, isPdf, mountBot, pdfFilename, postGrokWebhook, rateLimitMessage, recentContext, webhookFiles } from './grok.js';
 import {
+  renderAudit,
   renderBoard,
   renderProjects,
   renderCalendar,
@@ -381,12 +386,14 @@ export function createApp(config) {
     clearLoginAttempts(db, ip);
     const sessionId = crypto.randomBytes(32).toString('hex');
     createSession(db, user.id, sessionId, Date.now() + SESSION_MS);
+    recordSignIn(db, user.id);
     res.cookie('sid', signSession(sessionId, config.sessionSecret), cookieOpts(req, SESSION_MS));
     res.redirect(safeNext(String(req.body.next || '/')));
   });
 
   app.post('/logout', (req, res) => {
     if (!csrfOk(req)) return res.status(403).type('text').send('Form expired. Reload the page and try again.');
+    if (req.user) recordSignOut(db, req.user.id);
     if (req.sessionId) deleteSession(db, req.sessionId);
     res.clearCookie('sid', cookieOpts(req, 0));
     res.redirect('/login');
@@ -455,6 +462,7 @@ export function createApp(config) {
       }));
       return;
     }
+    if (filters.projectId) recordProjectView(db, filters.projectId, req.user.id);
     const listed = listTasks(db, filters);
     if (filters.inbox) attachMentionHints(db, listed, req.user.id);
     const tasks = withTime(db, listed);
@@ -608,6 +616,14 @@ export function createApp(config) {
     res.send(lines.join('\n'));
   });
 
+  app.get('/audit', requireStaff, (req, res) => {
+    html(res, 200, renderAudit({
+      user: req.user,
+      csrf: ensureCsrf(req, res),
+      board: auditBoard(db),
+    }));
+  });
+
   app.get('/manage', requireStaff, (req, res) => {
     const filters = manageFilters(req);
     html(res, 200, renderManage({
@@ -660,6 +676,7 @@ export function createApp(config) {
     const id = numericId(req.params.id);
     const task = id ? getTask(db, id) : null;
     if (!task) return html(res, 404, renderNotFound({ user: req.user, csrf: ensureCsrf(req, res) }));
+    if (task.project_id) recordProjectView(db, task.project_id, req.user.id);
     markMentionsRead(db, req.user.id, task.id);
     req.user.unreadMentions = unreadMentionCount(db, req.user.id);
     const comments = listComments(db, task.id);

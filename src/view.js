@@ -15,6 +15,7 @@ const ICONS = {
   chart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 16v-5M12 16V8M16 16v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   calendar: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 10h18M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   team: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6M16 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6M3 20a5 5 0 0 1 10 0M13 20a5 5 0 0 1 8 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
 };
 
 const BAD_MSGS = new Set(['badlogin', 'ratelimit', 'invalid', 'forbidden', 'email', 'lastsuper', 'short', 'toobig', 'notimer', 'grokoff', 'groklimit', 'grokfile']);
@@ -275,6 +276,7 @@ function layout({ title, user, active, crumb, actions = '', body, csrf, msg, peo
       ${navLink('/calendar', 'calendar', 'Calendar', active)}
       ${navLink('/?mentions=1', 'at', 'Mentions', active, unread)}
       ${navLink('/team', 'team', 'Team', active)}
+      ${staff ? navLink('/audit', 'eye', 'Audit', active) : ''}
       ${staff ? navLink('/manage', 'chart', 'Manage', active) : ''}
       ${staff ? navLink('/users', 'users', 'Users', active) : ''}
     </nav>
@@ -297,6 +299,7 @@ function layout({ title, user, active, crumb, actions = '', body, csrf, msg, peo
   <a class="${active === 'calendar' ? 'active' : ''}" href="/calendar">Calendar</a>
   <a class="${active === 'at' ? 'active' : ''}" href="/?mentions=1">Mentions${unread ? ` (${unread > 9 ? '9+' : unread})` : ''}</a>
   <a class="${active === 'team' ? 'active' : ''}" href="/team">Team</a>
+  ${staff ? `<a class="${active === 'eye' ? 'active' : ''}" href="/audit">Audit</a>` : ''}
   ${staff ? `<a class="${active === 'chart' ? 'active' : ''}" href="/manage">Manage</a>` : ''}
   ${staff ? `<a class="${active === 'users' ? 'active' : ''}" href="/users">Users</a>` : ''}
 </nav>
@@ -1487,6 +1490,77 @@ function teamCard(row) {
     <div class="load-track" title="${row.open} open"><span class="w-${Math.max(0, Math.min(100, Math.round(row.load || 0)))}"></span></div>
     ${teamTasks(row)}
   </article>`;
+}
+
+function auditClock(iso) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Johannesburg',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date(iso));
+}
+
+function auditStamp(iso, today) {
+  if (!iso) return '';
+  const day = dateInJohannesburg(iso);
+  const time = auditClock(iso);
+  if (day === today) return `Today, ${time}`;
+  const full = formatDue(day);
+  const label = day.slice(0, 4) === today.slice(0, 4) ? full.replace(/ \d{4}$/, '') : full;
+  return `${label}, ${time}`;
+}
+
+const LOOK_LABEL = { quiet: 'Quiet', noviews: 'No views', uneven: 'Uneven' };
+
+export function renderAudit({ user, csrf, board }) {
+  const today = todayDate();
+  const people = board?.people || [];
+  const projects = board?.projects || [];
+  const notes = board?.notes || [];
+  const peopleRows = people.map((person) => `<tr>
+    <td>${nameLine(person.name, person.color, person.id)}</td>
+    <td class="${person.stale ? 'audit-quiet' : ''}">${person.lastSignIn ? esc(auditStamp(person.lastSignIn, today)) : 'No sign-in recorded'}</td>
+    <td class="num${person.weekCount ? '' : ' late'}">${person.weekCount}</td>
+    <td>${person.lastProject ? esc(person.lastProject) : '—'}</td>
+  </tr>`).join('');
+  const projectRows = projects.map((project) => {
+    const notOpened = project.everyone ? 'Everyone' : (project.missing.length ? esc(project.missing.join(', ')) : '—');
+    return `<tr>
+      <td>${esc(project.name)}</td>
+      <td class="num${project.views ? '' : ' late'}">${project.views}</td>
+      <td class="num${project.people ? '' : ' late'}">${project.people}</td>
+      <td class="${project.lastViewed ? '' : 'audit-quiet'}">${project.lastViewed ? esc(auditStamp(project.lastViewed, today)) : 'Never'}</td>
+      <td>${notOpened}</td>
+    </tr>`;
+  }).join('');
+  const look = notes.length
+    ? `<ul class="look-list">${notes.map((note) => `<li class="look-row"><span>${esc(note.text)}</span><span class="look-tag">${LOOK_LABEL[note.tone] || ''}</span></li>`).join('')}</ul>`
+    : '<p class="hint look-empty">Nothing to flag.</p>';
+  const body = `
+    <div class="audit-grid">
+      ${sheet('People', `
+        <div class="table-wrap"><table class="grid">
+          <thead><tr><th>Person</th><th>Last sign-in</th><th>This week</th><th>Last project opened</th></tr></thead>
+          <tbody>${peopleRows || '<tr><td colspan="4">No active people yet.</td></tr>'}</tbody>
+        </table></div>
+      `, true, 'eye', '<span class="sheet-sub">Login activity</span>')}
+      ${sheet('Projects', `
+        <div class="table-wrap"><table class="grid">
+          <thead><tr><th>Project</th><th>Views</th><th>People</th><th>Last viewed</th><th>Not opened</th></tr></thead>
+          <tbody>${projectRows || '<tr><td colspan="5">No projects yet.</td></tr>'}</tbody>
+        </table></div>
+      `, true, 'eye', '<span class="sheet-sub">Who is looking</span>')}
+    </div>
+    ${sheet('Worth a look', look, true, 'eye')}`;
+  return layout({
+    title: 'Audit · Sunspec',
+    user,
+    csrf,
+    active: 'eye',
+    crumb: '<span>Audit</span>',
+    body,
+  });
 }
 
 export function renderTeam({ user, csrf, rows }) {

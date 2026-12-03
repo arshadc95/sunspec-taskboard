@@ -184,7 +184,15 @@ a { color: inherit; }
   padding: 10px 16px;
 }
 .sheet-title svg { width: 14px; height: 14px; flex: 0 0 auto; }
-.sheet-title .sheet-action { margin-left: auto; }
+.sheet-title .sheet-action,
+.sheet-title .sheet-sub { margin-left: auto; }
+.sheet-title .sheet-sub {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #ddd;
+}
 .sheet-title .btn { background: #fff; color: #111; border: 0; height: 28px; text-transform: none; letter-spacing: 0; font-weight: 700; }
 .sheet-body { padding: 16px; }
 .sheet-body.flush { padding: 0; }
@@ -933,6 +941,13 @@ table.grid td.num { text-align: left; }
 .delta.flat { color: #555; }
 td.num.late { color: #dc2626; font-weight: 700; }
 .manage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space); align-items: stretch; }
+.audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space); align-items: start; }
+.audit-quiet { color: #dc2626; font-weight: 700; }
+.look-list { list-style: none; margin: 0; padding: 0; }
+.look-row { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; padding: 10px 16px; border-bottom: 1px solid #eee; }
+.look-row:last-child { border-bottom: 0; }
+.look-tag { color: #dc2626; font-weight: 700; white-space: nowrap; }
+.look-empty { margin: 0; padding: 12px 16px; }
 .manage-grid > .sheet { height: 100%; display: flex; flex-direction: column; }
 .manage-block > h2 { margin: 0; padding: 10px 16px; background: #000; color: #fff; font-size: 13px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
 .card-sub { margin: 0; padding: 8px 16px 0; color: #666; font-size: 12px; font-weight: 500; line-height: 1.35; letter-spacing: 0; text-transform: none; }
@@ -950,7 +965,7 @@ td.num.late { color: #dc2626; font-weight: 700; }
 .ring { vertical-align: middle; }
 @media (max-width: 900px) {
   .kpi-row { grid-template-columns: 1fr 1fr; }
-  .manage-grid { grid-template-columns: 1fr; }
+  .manage-grid, .audit-grid { grid-template-columns: 1fr; }
   .manage-switch { margin-left: 0; flex-wrap: wrap; width: 100%; }
 }
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space); align-items: stretch; }
